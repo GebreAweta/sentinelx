@@ -1,0 +1,7 @@
+*.crt
+*.cer
+*.pem
+*.key
+*.csr
+*.p12
+*.pfx

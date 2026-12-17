@@ -1,0 +1,35 @@
+# Dependencies and build output
+.venv/
+node_modules/
+.next/
+dist/
+build/
+*.pyc
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+coverage/
+htmlcov/
+*.egg-info/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Data and artifacts
+postgres_data/
+redis_data/
+artifacts/
+backups/
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp

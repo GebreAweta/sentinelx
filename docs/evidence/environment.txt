@@ -1,0 +1,21 @@
+2026-12-17T20:06:22Z
+git_commit=no-commit
+python=3.14.10
+venv_python=3.14.10
+pytest=pytest 9.1.1
+node=v24.21.0
+npm=12.2.0
+next=16.4.6
+$ ./scripts/compose.sh -f docker-compose.yml -f docker-compose.dev.yml images
+CONTAINER                            REPOSITORY                         TAG                 PLATFORM            IMAGE ID            SIZE                CREATED
+sentinelx-dev-authorization-gate-1   sentinelx-dev-authorization-gate   latest              linux/amd64         9f8f37991174        407MB               292 years ago
+sentinelx-dev-backend-1              sentinelx-dev-backend              latest              linux/amd64         d40623168008        407MB               292 years ago
+sentinelx-dev-celery-beat-1          sentinelx-dev-celery-beat          latest              linux/amd64         f1dd89e5952d        407MB               292 years ago
+sentinelx-dev-celery-worker-1        sentinelx-dev-celery-worker        latest              linux/amd64         251ad8642ec1        407MB               292 years ago
+sentinelx-dev-egress-proxy-1         sentinelx-dev-egress-proxy         latest              linux/amd64         685c593da4de        282MB               292 years ago
+sentinelx-dev-frontend-1             sentinelx-dev-frontend             latest              linux/amd64         a73b22fc4f57        939MB               292 years ago
+sentinelx-dev-nginx-1                sentinelx-dev-nginx                latest              linux/amd64         ddd11b39e413        56.4MB              292 years ago
+sentinelx-dev-postgres-1             postgres                           16-alpine           linux/amd64         a3c40a6a77a9        297MB               292 years ago
+sentinelx-dev-redis-1                redis                              7-alpine            linux/amd64         bb8953020f65        40.4MB              292 years ago
+sentinelx-dev-redis-scanner-1        redis                              7-alpine            linux/amd64         bb8953020f65        40.4MB              292 years ago
+sentinelx-dev-scanner-worker-1       sentinelx-dev-scanner-worker       latest              linux/amd64         685c593da4de        282MB               292 years ago

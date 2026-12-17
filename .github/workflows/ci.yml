@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# All values below are throwaway CI-only values, never production secrets.
+# Real CI secrets may be supplied via repository secrets with these names.
+env:
+  ENVIRONMENT: test
+  POSTGRES_DB: sentinelx_ci
+  POSTGRES_USER: sentinelx_ci_owner
+  POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD || 'ci-only-owner-password' }}
+  APP_DB_PASSWORD: ${{ secrets.CI_APP_DB_PASSWORD || 'ci-only-app-password' }}
+  GATE_DB_PASSWORD: ${{ secrets.CI_GATE_DB_PASSWORD || 'ci-only-gate-password' }}
+  REDIS_PASSWORD: ${{ secrets.CI_REDIS_PASSWORD || 'ci-only-redis-password' }}
+  SCANNER_REDIS_PASSWORD: ${{ secrets.CI_SCANNER_REDIS_PASSWORD || 'ci-only-scanner-redis-password' }}
+  SECRET_KEY: ci-only-secret-key
+  JWT_SECRET_KEY: ci-only-jwt-secret-key
+  CSRF_SECRET: ci-only-csrf-secret
+  REPORT_SIGNING_SECRET: ci-only-report-signing-secret
+  ENCRYPTION_KEY: Y2ktb25seS1mZXJuZXQta2V5LTMyLWJ5dGVzISEhISE=
+  SCANNER_SERVICE_TOKEN: ci-only-service-token
+  FRONTEND_ORIGIN: http://localhost:8080
+  BACKEND_ORIGIN: http://backend:8000
+  DATABASE_URL: postgresql+psycopg://sentinelx_app:${{ secrets.CI_APP_DB_PASSWORD || 'ci-only-app-password' }}@localhost:5432/sentinelx_ci
+  MIGRATION_DATABASE_URL: postgresql+psycopg://sentinelx_ci_owner:${{ secrets.CI_POSTGRES_PASSWORD || 'ci-only-owner-password' }}@localhost:5432/sentinelx_ci
+  GATE_DATABASE_URL: postgresql+psycopg://sentinelx_gate:${{ secrets.CI_GATE_DB_PASSWORD || 'ci-only-gate-password' }}@localhost:5432/sentinelx_ci
+  REDIS_URL: redis://:${{ secrets.CI_REDIS_PASSWORD || 'ci-only-redis-password' }}@localhost:6379/0
+  CELERY_BROKER_URL: redis://:${{ secrets.CI_REDIS_PASSWORD || 'ci-only-redis-password' }}@localhost:6379/1
+  CELERY_RESULT_BACKEND: redis://:${{ secrets.CI_REDIS_PASSWORD || 'ci-only-redis-password' }}@localhost:6379/2
+  SCANNER_REDIS_URL: redis://:${{ secrets.CI_SCANNER_REDIS_PASSWORD || 'ci-only-scanner-redis-password' }}@localhost:6379/3
+  SCANNER_RESULT_BACKEND: redis://:${{ secrets.CI_SCANNER_REDIS_PASSWORD || 'ci-only-scanner-redis-password' }}@localhost:6379/4
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: sentinelx_ci
+          POSTGRES_USER: sentinelx_ci_owner
+          POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD || 'ci-only-owner-password' }}
+          APP_DB_PASSWORD: ${{ secrets.CI_APP_DB_PASSWORD || 'ci-only-app-password' }}
+          GATE_DB_PASSWORD: ${{ secrets.CI_GATE_DB_PASSWORD || 'ci-only-gate-password' }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentinelx_ci_owner -d sentinelx_ci"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        env:
+          REDIS_PASSWORD: ${{ secrets.CI_REDIS_PASSWORD || 'ci-only-redis-password' }}
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli -a ${{ secrets.CI_REDIS_PASSWORD || 'ci-only-redis-password' }} ping"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --upgrade pip
+          .venv/bin/python -m pip install --disable-pip-version-check \
+            -r backend/requirements.txt -r backend/requirements-dev.txt \
+            -r tests/requirements.txt
+
+      - name: Install frontend dependencies
+        run: |
+          cd frontend
+          if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+
+      - name: Create least-privilege CI database roles
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: 5432
+          PGPASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD || 'ci-only-owner-password' }}
+        run: bash infrastructure/docker/postgres/init/01-roles.sh
+
+      - name: Validate compose configuration and build images
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml build nginx backend frontend scanner
+
+      - name: Lint
+        run: make lint
+
+      - name: Typecheck
+        run: make typecheck
+
+      - name: Backend tests
+        run: .venv/bin/python -m pytest -q backend/tests
+
+      - name: Frontend tests
+        run: cd frontend && npm run typecheck && npm run lint && npm test -- --run
+
+      - name: Backend security tests
+        run: .venv/bin/python -m pytest -q backend/tests/security
+
+      - name: Scanner safety tests
+        run: .venv/bin/python -m pytest -q scanner/tests
+
+      - name: Root HTTP security harness (skips if no local stack)
+        run: .venv/bin/python -m pytest -q -rs tests
+
+      - name: pip-audit (advisory)
+        continue-on-error: true
+        run: |
+          if .venv/bin/pip-audit --version >/dev/null 2>&1; then
+            .venv/bin/pip-audit --disable-pip-version-check --requirement backend/requirements.txt
+          else
+            echo "pip-audit is not installed in CI; skipping advisory audit"
+          fi
+
+      - name: npm audit (advisory)
+        continue-on-error: true
+        run: cd frontend && npm audit --audit-level=high
+
+      - name: Bandit (if installed)
+        run: |
+          if .venv/bin/bandit --version >/dev/null 2>&1; then
+            .venv/bin/bandit -r backend scanner -x tests -ll
+          else
+            echo "Bandit is not installed in CI; skipping static security scan"
+          fi
+
+      - name: Trivy (if installed)
+        run: |
+          if command -v trivy >/dev/null 2>&1; then
+            trivy fs --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 .
+          else
+            echo "Trivy is not installed on the runner; skipping filesystem scan"
+          fi

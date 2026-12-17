@@ -1,0 +1,244 @@
+name: sentinelx
+
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  nginx:
+    <<: *common
+    build:
+      context: ./infrastructure/docker/nginx
+    ports:
+      - "8080:80"
+      - "8443:443"
+    environment:
+      NGINX_TLS_MODE: ${NGINX_TLS_MODE:-require}
+    volumes:
+      - ./infrastructure/nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./infrastructure/nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - frontend
+      - backend
+    # Compose encodes dependency container IDs in the service config; when a
+    # dependency is recreated (for example after `npm audit fix` changes the
+    # frontend image), Nginx must be recreated too so its upstream DNS cache
+    # does not keep pointing at the previous container IP.
+    networks:
+      - edge
+      - app
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  frontend:
+    <<: *common
+    build:
+      context: ./frontend
+      target: runner
+    environment:
+      NODE_ENV: production
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:8080}
+      BACKEND_ORIGIN: ${BACKEND_ORIGIN:-http://backend:8000}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - edge
+      - app
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  backend:
+    <<: *common
+    build:
+      context: ./backend
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file: .env
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - app
+      - data
+      - broker
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; raise SystemExit(0 if httpx.get('http://127.0.0.1:8000/health').status_code==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  authorization-gate:
+    <<: *common
+    build:
+      context: ./backend
+    command: ["uvicorn", "app.gate:app", "--host", "0.0.0.0", "--port", "8001"]
+    env_file: .env
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      GATE_DATABASE_URL: ${GATE_DATABASE_URL:?GATE_DATABASE_URL is required}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - data
+      - scanner
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; raise SystemExit(0 if httpx.get('http://127.0.0.1:8001/health').status_code==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  egress-proxy:
+    <<: *common
+    build:
+      context: ./scanner
+    command: ["python", "-m", "uvicorn", "scanner.egress.proxy:app", "--host", "0.0.0.0", "--port", "8002"]
+    env_file: .env
+    networks:
+      - scanner
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; raise SystemExit(0 if httpx.get('http://127.0.0.1:8002/health').status_code==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  scanner-worker:
+    <<: *common
+    build:
+      context: ./scanner
+    command: ["celery", "-A", "scanner.workers.worker:celery_app", "worker", "-Q", "scanner", "-n", "scanner@%h", "--concurrency=4", "-l", "INFO"]
+    env_file: .env
+    depends_on:
+      - authorization-gate
+      - egress-proxy
+      - redis-scanner
+    networks:
+      - broker
+      - scanner
+    healthcheck:
+      test: ["CMD", "python", "-c", "import scanner.workers.worker as w; raise SystemExit(0 if w.health_ok() else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  celery-worker:
+    <<: *common
+    build:
+      context: ./backend
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "api,scans", "-n", "api@%h", "--concurrency=2"]
+    env_file: .env
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - app
+      - data
+      - broker
+    # The backend image has an HTTP healthcheck; Celery workers do not serve
+    # HTTP, so override it with a broker round-trip that proves this worker is
+    # alive and processing control messages.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"from app.workers.celery_app import celery_app; raise SystemExit(0 if celery_app.control.ping(timeout=2) else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  celery-beat:
+    <<: *common
+    build:
+      context: ./backend
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "beat", "-l", "INFO", "--schedule=/tmp/celerybeat-schedule"]
+    env_file: .env
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - app
+      - data
+      - broker
+    # Beat is a scheduler with no HTTP listener; verify its broker connection.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"from app.workers.celery_app import celery_app; celery_app.connection().ensure_connection(max_retries=1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  postgres:
+    <<: *common
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelx}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelx}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}
+      GATE_DB_PASSWORD: ${GATE_DB_PASSWORD:?GATE_DB_PASSWORD is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinelx} -d ${POSTGRES_DB:-sentinelx}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    <<: *common
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-CHANGE_ME_REDIS_PASSWORD}"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-CHANGE_ME_REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis-scanner:
+    <<: *common
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${SCANNER_REDIS_PASSWORD:-CHANGE_ME_SCANNER_REDIS_PASSWORD}"]
+    networks:
+      - broker
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${SCANNER_REDIS_PASSWORD:-CHANGE_ME_SCANNER_REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
+  redis_data:
+  artifacts:
+
+networks:
+  edge:
+  app:
+    internal: true
+  data:
+    internal: true
+  broker:
+    internal: true
+  scanner:
